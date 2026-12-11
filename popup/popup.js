@@ -61,10 +61,23 @@ document.addEventListener('DOMContentLoaded', () => {
   // Toggle Inspect Mode button click
   toggleBtn.addEventListener('click', () => {
     chrome.runtime.sendMessage({ action: ACTIONS.TOGGLE_INSPECT }, (response) => {
-      if (response && response.active !== undefined) {
+      if (chrome.runtime.lastError || response?.error) {
+        statusText.textContent = response?.error || "Could not reach DOMLens.";
+      } else if (response && response.active !== undefined) {
         updateUI(response.active);
       }
     });
+  });
+
+  const [shortcut] = document.querySelectorAll('.shortcut-key');
+  chrome.commands.getAll().then(commands => {
+    shortcut.textContent = commands.find(command => command.name === 'toggle-inspect-mode')?.shortcut || 'Not assigned';
+  });
+  const workspace = document.querySelector('#workspaceBtn');
+  workspace.disabled = true;
+  chrome.windows.getCurrent().then(win => {
+    workspace.disabled = false;
+    workspace.onclick = () => chrome.sidePanel.open({windowId:win.id}).catch(error => { statusText.textContent = error.message; });
   });
 
   // Documentation button click
@@ -76,7 +89,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Settings button click placeholder
   settingsBtn.addEventListener('click', () => {
-    alert('DOMLens Inspector Settings: Theme, Keyboard Shortcuts, and AI Prompt Rules configured via Popup and Panel controls.');
+    chrome.runtime.openOptionsPage();
   });
 
   /**

@@ -38,6 +38,9 @@ export class ComponentState {
       zoom: null // null = auto-fit, number = explicit scale (e.g. 1.0)
     };
 
+    this.revision = 0;
+    this.history = [];
+    this.position = 0;
     this.selectedElement = null;
     this.theme = 'dark'; // 'light' | 'dark' | 'system'
     this.activeTab = 'live';
@@ -134,6 +137,9 @@ export class ComponentState {
       changes: []
     };
 
+    this.revision++;
+    this.history = [{...this.current}];
+    this.position = 0;
     this.notify('element_selected');
   }
 
@@ -157,6 +163,11 @@ export class ComponentState {
     this.react.code = '';
     this.react.status = 'idle';
 
+    this.revision++;
+    this.history.splice(this.position + 1);
+    this.history.push({...this.current});
+    if (this.history.length > 20) this.history.splice(1, 1);
+    this.position = this.history.length - 1;
     this.notify('current_updated');
   }
 
@@ -175,9 +186,14 @@ export class ComponentState {
    * Restores current component to original captured state
    */
   resetToOriginal() {
-    this.current.html = this.original.html;
-    this.current.css = this.original.css;
-    this.current.changes = [];
+    this.restoreRevision(0);
+  }
+
+  restoreRevision(index) {
+    if (!Number.isInteger(index) || !this.history[index]) return;
+    this.position = index;
+    this.current = {...this.history[index]};
+
     this.react.code = '';
     this.react.status = 'idle';
     this.editState = {
@@ -186,6 +202,7 @@ export class ComponentState {
       error: null,
       changes: []
     };
+    this.revision++;
     this.notify('reset');
   }
 

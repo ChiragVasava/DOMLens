@@ -19,11 +19,12 @@
 export function normalizeUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return trimmed;
+  if (/^data:(image|video)\//i.test(trimmed) || trimmed.startsWith('blob:')) return trimmed;
   try {
-    return new URL(trimmed, document.baseURI).href;
+    const url = new URL(trimmed, document.baseURI);
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
   } catch (e) {
-    return trimmed;
+    return '';
   }
 }
 

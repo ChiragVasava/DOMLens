@@ -1,91 +1,56 @@
-/**
- * DOMLens - Background Service Worker
- * 
- * Manages extension state, handles command shortcuts, and orchestrates messaging
- * between Popup UI and Active Tab content scripts.
- */
-
+import { callLlmEditComponent, callLlmGenerateReact, getLlmConfig } from '../utils/llm_service.js';
 import { ACTIONS } from '../utils/constants.js';
 
-// Initialize storage defaults on install
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({
-    inspectModeActive: false,
-    version: '1.0.0'
-  });
-  console.log('[DOMLens] Extension installed successfully.');
-});
-
-// Command listener (Ctrl+Shift+I / Cmd+Shift+I)
-chrome.commands.onCommand.addListener(async (command) => {
-  if (command === 'toggle-inspect-mode') {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab && tab.id) {
-      toggleTabInspectMode(tab.id);
-    }
+async function dispatch(action) {
+  const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+  if (!tab?.id) throw new Error('No active tab.');
+  const target = {tabId: tab.id};
+  if (action === ACTIONS.TOGGLE_INSPECT) {
+    await chrome.scripting.executeScript({target,files:['content/agent.js']});
   }
-});
-
-// Runtime message dispatcher
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === ACTIONS.TOGGLE_INSPECT) {
-    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
-      if (tab && tab.id) {
-        toggleTabInspectMode(tab.id, sendResponse);
-      }
-    });
-    return true; // async response handle
-  }
-
-  if (message.action === ACTIONS.GET_INSPECT_STATE) {
-    chrome.storage.local.get(['inspectModeActive'], (result) => {
-      sendResponse({ active: !!result.inspectModeActive });
-    });
-    return true;
-  }
-});
-
-/**
- * Toggles inspect state for a specific tab and updates local storage
- * @param {number} tabId 
- * @param {Function} [sendResponse] 
- */
-async function toggleTabInspectMode(tabId, sendResponse = null) {
   try {
-    const { inspectModeActive } = await chrome.storage.local.get(['inspectModeActive']);
-    const newState = !inspectModeActive;
-
-    await chrome.storage.local.set({ inspectModeActive: newState });
-
-    // Send toggle state to content script in target tab
-    chrome.tabs.sendMessage(tabId, {
-      action: ACTIONS.INSPECT_STATE_CHANGED,
-      active: newState
-    }).catch(async (err) => {
-      // Content script may not be loaded yet; dynamically inject loader script
-      console.warn('[DOMLens] Direct message failed, injecting content loader script...', err);
-      try {
-        await chrome.scripting.executeScript({
-          target: { tabId },
-          files: ['content/loader.js']
-        });
-        // Retry message after injection
-        setTimeout(() => {
-          chrome.tabs.sendMessage(tabId, {
-            action: ACTIONS.INSPECT_STATE_CHANGED,
-            active: newState
-          });
-        }, 150);
-      } catch (injectErr) {
-        console.error('[DOMLens] Injection failed:', injectErr);
-      }
-    });
-
-    if (sendResponse) {
-      sendResponse({ success: true, active: newState });
-    }
-  } catch (err) {
-    console.error('[DOMLens] Toggle state error:', err);
-    if (sendResponse) sendResponse({ success: false, error: err.message });
+    return await chrome.tabs.sendMessage(tab.id, {action}, {frameId: 0});
+  } catch (error) {
+    if (action === ACTIONS.GET_INSPECT_STATE) return {active: false};
+    throw error;
   }
 }
+
+chrome.commands.onCommand.addListener(command => {
+  if (command === 'toggle-inspect-mode') dispatch(ACTIONS.TOGGLE_INSPECT).catch(console.warn);
+});
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (!sender.url?.startsWith(chrome.runtime.getURL('')) || ![ACTIONS.TOGGLE_INSPECT, ACTIONS.GET_INSPECT_STATE].includes(message.action)) return;
+  dispatch(message.action).then(respond, () => respond({error: 'Inspection is unavailable on this page.'}));
+  return true;
+});
+
+chrome.runtime.onInstalled.addListener(() => { getLlmConfig().catch(console.error); });
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message.action !== 'OPEN_OPTIONS') return;
+  chrome.runtime.openOptionsPage().then(() => respond(true), () => respond(false));
+  return true;
+});
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== 'component-ai' || port.sender?.id !== chrome.runtime.id) return;
+  const controller = new AbortController();
+  port.onDisconnect.addListener(() => controller.abort());
+  let started = false;
+  port.onMessage.addListener(async ({kind,payload}) => {
+    if (started) return;
+    started = true;
+    const timeout = setTimeout(() => {
+      if (!controller.signal.aborted) port.postMessage({error:'The AI request timed out. Your component was not changed.'});
+      controller.abort();
+    }, 90000);
+    try {
+      if (!['edit','react'].includes(kind) || !payload || JSON.stringify(payload).length > 512000) throw new Error('Select a smaller component for AI editing.');
+      const run = kind === 'edit' ? callLlmEditComponent : callLlmGenerateReact;
+      const result = await run({...payload,signal:controller.signal});
+      if (!controller.signal.aborted) port.postMessage({result});
+    } catch(error) {
+      if (!controller.signal.aborted) port.postMessage({error:error.message});
+    } finally { clearTimeout(timeout); }
+  });
+});

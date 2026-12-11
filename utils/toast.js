@@ -86,9 +86,10 @@ export class ToastManager {
 
     toast.innerHTML = `
       <span style="color:${colors[type]}; font-weight:bold;">${icons[type]}</span>
-      <span>${message}</span>
+      <span></span>
     `;
 
+    toast.lastElementChild.textContent = message;
     this.container.appendChild(toast);
 
     // Trigger animation

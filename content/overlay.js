@@ -31,14 +31,11 @@ export class InspectorOverlay {
    * Initializes host container and Shadow DOM
    */
   initShadowDom() {
-    if (document.getElementById('website-inspector-root')) {
-      this.hostElement = document.getElementById('website-inspector-root');
-      this.shadowRoot = this.hostElement.shadowRoot;
-    } else {
+    {
       this.hostElement = document.createElement('website-inspector-root');
       this.hostElement.id = 'website-inspector-root';
       this.hostElement.style.cssText = 'position: absolute; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647; pointer-events: none;';
-      this.shadowRoot = this.hostElement.attachShadow({ mode: 'open' });
+      this.shadowRoot = this.hostElement.attachShadow({ mode: 'closed' });
       document.documentElement.appendChild(this.hostElement);
     }
 
@@ -221,7 +218,7 @@ export class InspectorOverlay {
 
       this.tooltip.innerHTML = `
         <div class="tooltip-card-header">
-          <span class="tooltip-card-tag">${tag}</span>
+          <span class="tooltip-card-tag"></span>
           <span class="tooltip-card-dim">${dim}</span>
         </div>
         <div class="tooltip-card-divider"></div>
@@ -235,7 +232,7 @@ export class InspectorOverlay {
         </div>
         <div class="tooltip-card-row">
           <span class="tooltip-card-label">Font</span>
-          <span class="tooltip-card-pill">${fontStr}</span>
+          <span class="tooltip-card-pill"></span>
         </div>
         <div class="tooltip-card-row">
           <span class="tooltip-card-label">Padding</span>
@@ -247,6 +244,8 @@ export class InspectorOverlay {
         </div>
       `;
 
+      this.tooltip.querySelector(".tooltip-card-tag").textContent = tag;
+      this.tooltip.querySelectorAll(".tooltip-card-pill")[2].textContent = fontStr;
       let top = rect.top - 140;
       if (top < 10) top = rect.bottom + 10;
 

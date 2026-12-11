@@ -6,6 +6,7 @@
  * Supports YouTube thumbnails, lazy-loaded images, SVG graphics, and dynamic media containers.
  */
 
+import { sanitizeComponent } from '../utils/sanitize.js';
 import { getCssSelector } from '../utils/selector.js';
 import { getDomHierarchy, getElementAttributes, getCleanTextContent } from '../utils/dom.js';
 import { extractComputedStyles, getRawCssString } from '../utils/style.js';
@@ -111,7 +112,7 @@ export function extractElementData(element) {
   if (!(element instanceof Element)) return null;
 
   const tag = element.tagName.toLowerCase();
-  const attributes = getElementAttributes(element);
+  
   const selector = getCssSelector(element);
   const domInfo = getDomHierarchy(element);
   const styles = extractComputedStyles(element);
@@ -125,22 +126,27 @@ export function extractElementData(element) {
   const implicitRole = getImplicitRole(element);
   const explicitRole = element.getAttribute('role');
   const role = explicitRole || implicitRole || 'N/A';
-  const accessibleName = extractAccessibleName(element);
+  
 
   // Dedicated Component HTML & CSS Extraction
-  const componentHtml = extractComponentHTML(element);
-  const componentCss = extractComponentCSS(element, effectiveColors) || rawCss;
+  const clone = createCaptureClone(element);
+  const attributes = getElementAttributes(clone);
+  const accessibleName = extractAccessibleName(clone);
+  const scope = crypto.randomUUID();
+  clone.setAttribute('data-domlens-scope', scope);
+  const componentHtml = sanitizeComponent(clone.outerHTML);
+  const componentCss = extractComponentCSS(element, effectiveColors, scope) || rawCss;
 
   // General Attributes & Properties
   const general = {
     tagName: tag.toUpperCase(),
     id: element.id || 'N/A',
     classList: Array.from(element.classList),
-    textContent: getCleanTextContent(element, 300),
-    innerHTML: element.innerHTML ? (element.innerHTML.length > 500 ? element.innerHTML.substring(0, 500) + '...' : element.innerHTML) : '',
-    outerHTML: element.outerHTML ? (element.outerHTML.length > 500 ? element.outerHTML.substring(0, 500) + '...' : element.outerHTML) : '',
-    fullOuterHTML: componentHtml || element.outerHTML || '',
-    value: element.value !== undefined ? String(element.value) : 'N/A',
+    textContent: getCleanTextContent(clone, 300),
+    innerHTML: clone.innerHTML.slice(0, 500),
+    outerHTML: componentHtml.slice(0, 500),
+    fullOuterHTML: componentHtml,
+    value: 'N/A',
     name: element.getAttribute('name') || 'N/A',
     type: element.getAttribute('type') || 'N/A',
     placeholder: element.getAttribute('placeholder') || 'N/A',
@@ -160,7 +166,7 @@ export function extractElementData(element) {
 
   // Element Specific Details (Images, YouTube Thumbnails, Links, Buttons, Inputs, SVGs)
   const specialDetails = extractSpecializedDetails(element, tag, styles);
-  const pageStyles = getPageStylesheets();
+  
   const rect = element.getBoundingClientRect();
 
   return {
@@ -181,12 +187,19 @@ export function extractElementData(element) {
     rawCss: componentCss,
     componentHtml,
     componentCss,
-    pageStyles,
+
     effectiveBg: effectiveColors.effectiveBg,
     effectiveColor: effectiveColors.effectiveColor,
     effectiveFontFamily: effectiveColors.effectiveFontFamily,
     colorScheme: effectiveColors.colorScheme,
-    baseUrl: window.location.href,
+    diagnostics: {
+      styleLimitReached: boundedDescendants(element,251).length > 250,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      frame: element.localName === 'iframe',
+      hasParent: Boolean(element.parentElement),
+      hasChild: Boolean(element.firstElementChild)
+    },
     widthPx: Math.round(rect.width),
     heightPx: Math.round(rect.height)
   };
@@ -200,6 +213,10 @@ export function extractElementData(element) {
 export function extractComponentHTML(element) {
   if (!(element instanceof Element)) return '';
 
+  return sanitizeComponent(createCaptureClone(element).outerHTML);
+}
+
+function createCaptureClone(element) {
   const clone = element.cloneNode(true);
 
   // Remove internal inspector elements if present
@@ -268,21 +285,6 @@ export function extractComponentHTML(element) {
   });
 
   // Preserve form input values and states
-  const origInputs = element.querySelectorAll('input, textarea, select');
-  const cloneInputs = clone.querySelectorAll('input, textarea, select');
-  origInputs.forEach((orig, idx) => {
-    const cl = cloneInputs[idx];
-    if (!cl) return;
-    if (orig.tagName === 'TEXTAREA') {
-      cl.textContent = orig.value;
-    } else if (orig.type === 'checkbox' || orig.type === 'radio') {
-      if (orig.checked) cl.setAttribute('checked', '');
-      else cl.removeAttribute('checked');
-    } else if (orig.value !== undefined) {
-      cl.setAttribute('value', orig.value);
-    }
-  });
-
   // Ensure SVGs have proper xmlns attribute
   if (clone.tagName.toLowerCase() === 'svg' && !clone.getAttribute('xmlns')) {
     clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
@@ -346,7 +348,25 @@ export function extractComponentHTML(element) {
     }
   } catch (e) {}
 
-  return clone.outerHTML || '';
+  for (const node of [clone, ...clone.querySelectorAll('*')]) {
+    if (node.matches('input,textarea,select,option')) {
+      node.removeAttribute('value');
+      node.removeAttribute('selected');
+      node.removeAttribute('checked');
+    }
+    if (node.matches('textarea,[contenteditable]:not([contenteditable="false"])') || (node === clone && element.isContentEditable)) node.replaceChildren();
+    if (node.matches('script,template,iframe,object,embed')) {
+      node.replaceChildren();
+      node.removeAttribute('src');
+      node.removeAttribute('srcdoc');
+      node.removeAttribute('data');
+      if (node !== clone) node.remove();
+    }
+    for (const attr of [...node.attributes]) {
+      if (/^on/i.test(attr.name) || attr.name === 'nonce') node.removeAttribute(attr.name);
+    }
+  }
+  return clone;
 }
 
 /**
@@ -358,7 +378,14 @@ export function extractComponentHTML(element) {
  * @param {Object} [effectiveColors=null]
  * @returns {string} Scoped CSS declarations block
  */
-export function extractComponentCSS(element, effectiveColors = null) {
+function boundedDescendants(root, limit) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  const nodes = [];
+  while (nodes.length < limit && walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+
+export function extractComponentCSS(element, effectiveColors = null, scope = null) {
   if (!(element instanceof Element)) return '';
 
   const colors = effectiveColors || getEffectiveElementColors(element);
@@ -503,10 +530,10 @@ export function extractComponentCSS(element, effectiveColors = null) {
 
   // 1. Root element styles
   const rootTag = element.tagName.toLowerCase();
-  const rootId = element.id ? `#${element.id}` : '';
+  const rootId = element.id ? `#${CSS.escape(element.id)}` : '';
   const rootClasses = Array.from(element.classList).filter(c => !c.startsWith('website-inspector'));
-  const rootClass = rootClasses.length ? `.${rootClasses.join('.')}` : '';
-  const rootSelector = rootId || (rootClass ? `${rootTag}${rootClass}` : rootTag);
+  const rootClass = rootClasses.length ? `.${rootClasses.map(c => CSS.escape(c)).join('.')}` : '';
+  const rootSelector = scope ? '[data-domlens-scope="' + scope + '"]' : rootId || (rootClass ? `${rootTag}${rootClass}` : rootTag);
 
   const rootDecls = buildDeclarations(element, true);
   if (rootDecls) {
@@ -520,7 +547,7 @@ export function extractComponentCSS(element, effectiveColors = null) {
   if (rootAfter) rules.push(rootAfter);
 
   // 2. Descendants (up to 250 elements)
-  const descendants = Array.from(element.querySelectorAll('*')).slice(0, 250);
+  const descendants = boundedDescendants(element, 250);
 
   for (const child of descendants) {
     if (child.closest('#website-inspector-root')) continue;
@@ -638,7 +665,7 @@ function extractSpecializedDetails(element, tag, styles) {
 
   if (childImg || bgImageUrl) {
     const img = /** @type {HTMLImageElement} */ (childImg || {});
-    const url = img.currentSrc || img.src || img.getAttribute('data-src') || img.getAttribute('data-thumb') || bgImageUrl || 'N/A';
+    const url = img.currentSrc || img.src || img.getAttribute?.('data-src') || img.getAttribute?.('data-thumb') || bgImageUrl || 'N/A';
 
     details.type = 'IMAGE';
     details.imageUrl = url;
@@ -665,7 +692,7 @@ function extractSpecializedDetails(element, tag, styles) {
   } else if (tag === 'input' || tag === 'textarea' || tag === 'select') {
     details.type = 'INPUT';
     details.inputType = element.type || tag;
-    details.value = element.value || 'N/A';
+    details.value = 'Not captured';
     details.placeholder = element.placeholder || 'N/A';
     details.autocomplete = element.autocomplete || 'N/A';
     details.isRequired = element.required || false;
