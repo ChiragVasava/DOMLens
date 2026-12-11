@@ -33,28 +33,10 @@ class DOMLensEngine {
     try {
       this.overlay = new InspectorOverlay();
       // The panel lives inside the SAME shadow root as the overlay boxes
-      this.panel = new InspectorPanel(this.overlay.shadowRoot);
-
-      // Register panel close callback to clear all overlays
-      this.panel.onClose = () => {
-        this.overlay.hideAll();
-        // Notify background that inspect mode is now off
-        chrome.runtime.sendMessage({ action: ACTIONS.TOGGLE_INSPECT }).catch(() => {});
-      };
+      this.panel = null;
 
       // Listen to background service worker state change messages
       chrome.runtime.onMessage.addListener(this.handleMessage);
-
-      // Sync initial state from extension storage
-      chrome.runtime.sendMessage({ action: ACTIONS.GET_INSPECT_STATE }, (res) => {
-        if (chrome.runtime.lastError) {
-          console.warn('[DOMLens] Could not get inspect state:', chrome.runtime.lastError.message);
-          return;
-        }
-        if (res && res.active) {
-          this.enable();
-        }
-      });
 
       console.log('[DOMLens] Engine initialized successfully.');
     } catch (err) {
@@ -73,6 +55,7 @@ class DOMLensEngine {
     document.addEventListener('click', this.handleClick, true);
     document.addEventListener('keydown', this.handleKeyDown, true);
 
+    this.previousCursor = document.body.style.cursor;
     document.body.style.cursor = 'crosshair';
     console.log('[DOMLens] Inspect mode ENABLED');
   }
@@ -89,11 +72,12 @@ class DOMLensEngine {
     document.removeEventListener('click', this.handleClick, true);
     document.removeEventListener('keydown', this.handleKeyDown, true);
 
-    document.body.style.cursor = '';
+    document.body.style.cursor = this.previousCursor;
+    this.lastHoverElement = null;
 
     if (hideSelected) {
       this.overlay.hideAll();
-      this.panel.hide();
+      this.panel?.hide();
     } else {
       // Keep selected highlight + panel visible — just stop hovering
       this.overlay.hideHover();
@@ -141,16 +125,28 @@ class DOMLensEngine {
     const target = document.elementFromPoint(e.clientX, e.clientY);
     if (!target || target.closest('#website-inspector-root')) return;
 
+    this.capture(target);
+    this.disable(false);
+  }
+
+  capture(target) {
+    this.selected = target;
     // Highlight selected element & extract data
     this.overlay.updateSelected(target);
     const data = extractElementData(target);
+    if (!this.panel) {
+      this.panel = new InspectorPanel(this.overlay.shadowRoot);
+      this.panel.state.subscribe((_,event) => {
+        if (['current_updated','reset'].includes(event)) chrome.runtime.sendMessage({action:'SELECTION_CHANGED'}).catch(() => {});
+      });
+      this.panel.onClose = () => { this.disable(true); this.overlay.hideAll(); };
+    }
     this.panel.updateData(data, target);
+    this.snapshot = {version:1, id:crypto.randomUUID(), data, assets:this.panel.state.original.assets};
+    chrome.runtime.sendMessage({action:'SELECTION_CHANGED'}).catch(() => {});
 
-    // Disable inspect hover mode after picking an element (keep selected box visible)
-    this.disable(false);
 
-    // Inform background worker of state change (toggle off)
-    chrome.runtime.sendMessage({ action: ACTIONS.TOGGLE_INSPECT }).catch(() => {});
+
   }
 
   /**
@@ -160,7 +156,7 @@ class DOMLensEngine {
   handleKeyDown(e) {
     if (e.key === 'Escape' || e.keyCode === 27) {
       this.disable(true);
-      chrome.runtime.sendMessage({ action: ACTIONS.TOGGLE_INSPECT }).catch(() => {});
+
     }
   }
 
@@ -174,6 +170,37 @@ class DOMLensEngine {
     if (!message || !message.action) return;
 
     switch (message.action) {
+      case 'CHANGE_REVISION': {
+        const state = this.panel?.state;
+        if (!this.snapshot || message.id !== this.snapshot.id || message.base !== state.revision) {
+          sendResponse({error:'Selection changed. Your edit was not applied.'});
+          break;
+        }
+        if (message.next && typeof message.next.html === 'string' && typeof message.next.css === 'string') {
+          state.updateCurrent(message.next.html,message.next.css);
+        } else state.restoreRevision(message.position);
+        this.panel.renderTabContent();
+        sendResponse({ok:true});
+        break;
+      }
+      case 'MOVE_SELECTION': {
+        if (!this.selected?.isConnected) { sendResponse({error:'Selection is no longer on the page.'}); break; }
+        const node = message.direction === 'parent' ? this.selected.parentElement : this.selected.firstElementChild;
+        if (node && node !== this.overlay.hostElement) this.capture(node);
+        sendResponse({moved:Boolean(node)});
+        break;
+      }
+      case 'READ_SELECTION':
+        const state = this.panel?.state;
+        sendResponse(this.snapshot ? {...this.snapshot,revision:state.revision,position:state.position,historyLength:state.history.length,current:state.current} : null);
+        break;
+      case ACTIONS.TOGGLE_INSPECT:
+        if (this.isActive) this.disable(true); else this.enable();
+        sendResponse({active: this.isActive});
+        break;
+      case ACTIONS.GET_INSPECT_STATE:
+        sendResponse({active: this.isActive});
+        break;
       case ACTIONS.INSPECT_STATE_CHANGED:
         if (message.active) {
           this.enable();

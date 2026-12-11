@@ -1,0 +1,10 @@
+import {build} from 'esbuild';
+import {cp, mkdir} from 'node:fs/promises';
+await mkdir('dist',{recursive:true});
+for (const dir of ['assets','background','content','options','popup','utils']) await cp(dir,'dist/'+dir,{recursive:true});
+await cp('sidepanel/index.html','dist/sidepanel/index.html');
+await cp('sidepanel/panel.css','dist/sidepanel/panel.css');
+await build({entryPoints:['sidepanel/workspace.tsx'],bundle:true,outfile:'dist/sidepanel/workspace.js',minify:true,format:'esm'});
+await build({entryPoints:['content/inspector.js'],bundle:true,outfile:'dist/content/agent.js',minify:true,format:'iife'});
+await cp('manifest.json','dist/manifest.json');
+await cp('LICENSE','dist/LICENSE');

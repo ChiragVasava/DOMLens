@@ -1,23 +1,9 @@
-/**
- * DOMLens - Production-Grade React & Code Generator
- *
- * Synthesizes valid, standalone, warning-free React JSX components from extracted DOM telemetry.
- * Supports HTML+CSS and React JSX (with Tailwind CSS + Scoped Styles).
- *
- * Architecture:
- *  1. sanitizeHtmlForReact  — strip comments, unwrap Polymer templates, strip framework attrs
- *  2. preventInvalidNesting — eliminate nested <button> inside <button> and <a> inside <a>
- *  3. htmlToJsx             — class→className, for→htmlFor (label only), style→JSX object with CSS custom properties
- *  4. parameterizeAssets    — optional avatar/profile asset parameterization with defaults
- *  5. injectTailwindOnRoot  — inject computed Tailwind utility classes on root element
- *  6. validateAndRepairJsx  — syntax & structure validation before presentation
- */
-
 import { mapStylesToTailwind } from './tailwind_mapper.js';
 
 export const CODE_FORMATS = {
   HTML_CSS: 'html+css',
-  REACT:    'react'
+  REACT:    'react',
+  TSX:      'tsx'
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -116,6 +102,7 @@ const FRAMEWORK_ATTRS = [
 // ─────────────────────────────────────────────────────────────────
 // Main Dispatcher
 // ─────────────────────────────────────────────────────────────────
+/** @param {object} data @param {string} format @param {string|null} currentHtml @param {string|null} currentCss */
 export function generateComponentCode(data, format = CODE_FORMATS.HTML_CSS, currentHtml = null, currentCss = null) {
   if (!data && !currentHtml) return '';
 
@@ -131,8 +118,8 @@ export function generateComponentCode(data, format = CODE_FORMATS.HTML_CSS, curr
   const tailwindClasses = mapStylesToTailwind(styles, tag);
 
   const fmt = (format || '').toLowerCase();
-  if (fmt === 'react' || fmt === CODE_FORMATS.REACT) {
-    return generateReactTailwind(rawHtml, rawCss, componentName, styles, tailwindClasses, data || { tag, selector: '' });
+  if (fmt === CODE_FORMATS.REACT || fmt === CODE_FORMATS.TSX) {
+    return generateReactTailwind(rawHtml, rawCss, componentName, tailwindClasses, fmt === CODE_FORMATS.TSX);
   }
 
   // HTML + CSS format
@@ -144,427 +131,20 @@ function generateHtmlWithCss(html, css) {
   const cleanHtml = html.trim();
   const cleanCss = (css || '').trim();
   if (!cleanCss) return cleanHtml;
-  return `${cleanHtml}\n\n<style>\n${cleanCss}\n</style>`;
+  return `${cleanHtml}\n\n<style>\n${cleanCss.replace(/</g, '\\3c ')}\n</style>`;
 }
 
 // ─────────────────────────────────────────────────────────────────
 // React + Tailwind CSS Generator
 // ─────────────────────────────────────────────────────────────────
 
-function generateReactTailwind(rawHtml, rawCss, componentName, styles, tailwindClasses, data) {
-  if (!rawHtml) return buildEmptyReactComponent(componentName, tailwindClasses);
-
-  // Step 1: Sanitize HTML (strips comments, Polymer template wrappers, framework attrs, maps custom elements)
-  let cleanHtml = sanitizeHtmlForReact(rawHtml);
-
-  // Step 2: Prevent invalid interactive nesting (never generate <button> inside <button> or <a> inside <a>)
-  cleanHtml = preventInvalidNesting(cleanHtml);
-
-  // Step 3: Parameterize reusable user assets (avatar/profile photo) if detected
-  const { htmlWithProps, avatarProp } = parameterizeAssets(cleanHtml);
-  cleanHtml = htmlWithProps;
-
-  // Step 4: Convert HTML → React JSX (attribute mapping, for→htmlFor on label only, style objects with CSS custom properties)
-  let jsxBody = htmlToJsx(cleanHtml);
-
-  // Step 5: Inject Tailwind classes onto root element
-  if (tailwindClasses) {
-    jsxBody = injectTailwindOnRoot(jsxBody, tailwindClasses);
-  }
-
-  // Step 6: Validate & Repair JSX
-  jsxBody = validateAndRepairJsx(jsxBody);
-
-  // Step 7: Build props signature & JSDoc
-  const propsBlock = buildPropsJsdoc(data, tailwindClasses);
-  const typedProps = buildTypedProps(data, avatarProp);
-
-  // Step 8: Assemble component shell with optional scoped CSS for standalone fidelity
-  const cleanCss = (rawCss || '').trim();
-  const styleBlock = cleanCss ? `      <style>{\`\n/* Scoped Component Styles */\n${cleanCss}\n      \`}</style>\n` : '';
-
-  return `import React from 'react';
-
-${propsBlock}
-export default function ${componentName}(${typedProps}) {
-  return (
-    <>
-${styleBlock}${indentCode(jsxBody, 6)}
-    </>
-  );
-}`;
-}
-
-function buildEmptyReactComponent(name, twClasses) {
-  return `import React from 'react';\n\nexport default function ${name}({ className = '', children }) {\n  return (\n    <div className={\`${twClasses} \${className}\`}>\n      {children}\n    </div>\n  );\n}`;
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Step 1: sanitizeHtmlForReact
-// ─────────────────────────────────────────────────────────────────
-function sanitizeHtmlForReact(html) {
-  if (!html) return '';
-  let h = html;
-
-  // Strip HTML comments (<!-- ... -->)
-  h = h.replace(/<!--[\s\S]*?-->/g, '');
-
-  // User Rule 5: Safely remove Polymer template elements (<ps-dom-if>, <dom-if>, <dom-repeat>, <template>)
-  // Unwrap template wrappers so any meaningful content inside is preserved
-  h = h.replace(/<\/?(?:ps-dom-if|dom-if|dom-repeat|dom-bind)\b[^>]*>/gi, '');
-  h = h.replace(/<template\b[^>]*>([\s\S]*?)<\/template>/gi, '$1');
-  // Strip any remaining empty template tags
-  h = h.replace(/<template\b[^>]*\/>/gi, '');
-
-  // Strip null-mapped elements (ripples / internal interaction markers)
-  Object.entries(CUSTOM_ELEMENT_MAP).forEach(([tag, mapped]) => {
-    if (mapped === null) {
-      h = h.replace(new RegExp(`<${tag}[^>]*>[\\s\\S]*?<\\/${tag}>`, 'gi'), '');
-      h = h.replace(new RegExp(`<${tag}[^>]*/>`, 'gi'), '');
-    }
-  });
-
-  // Replace known custom elements with standard HTML
-  Object.entries(CUSTOM_ELEMENT_MAP).forEach(([customTag, htmlTag]) => {
-    if (htmlTag === null) return;
-    h = h.replace(
-      new RegExp(`<(${customTag})(\\s[^>]*)?>`, 'gi'),
-      (_, _t, attrs) => `<${htmlTag}${attrs || ''}>`
-    );
-    h = h.replace(new RegExp(`<\\/${customTag}>`, 'gi'), `</${htmlTag}>`);
-  });
-
-  // Generic fallback for any remaining custom elements:
-  // ytd-* -> div, yt-* -> span, tp-yt-* -> div
-  h = h.replace(/<(ytd-[\w-]+)(\s[^>]*)?>/gi,  (_, _t, attrs) => `<div${attrs || ''}>`);
-  h = h.replace(/<\/(ytd-[\w-]+)>/gi, '</div>');
-  h = h.replace(/<(yt-[\w-]+)(\s[^>]*)?>/gi,   (_, _t, attrs) => `<span${attrs || ''}>`);
-  h = h.replace(/<\/(yt-[\w-]+)>/gi, '</span>');
-  h = h.replace(/<(tp-yt-[\w-]+)(\s[^>]*)?>/gi, (_, _t, attrs) => `<div${attrs || ''}>`);
-  h = h.replace(/<\/(tp-yt-[\w-]+)>/gi, '</div>');
-
-  // User Rule 4: Strip Polymer/Lit framework implementation attributes
-  FRAMEWORK_ATTRS.forEach(attr => {
-    h = h.replace(
-      new RegExp(`\\s${escapeRegex(attr)}(=("[^"]*"|'[^']*'|\\{[^}]*\\}))?`, 'gi'),
-      ''
-    );
-  });
-
-  // Strip is="dom-if" or any is="..." implementation attribute
-  h = h.replace(/\s\bis=(["']).*?\1/gi, '');
-
-  // Strip JSON/HTML-entity blobs in attributes
-  h = h.replace(/\s[\w-]+="\{&quot;[\s\S]*?\}"/gi, '');
-  h = h.replace(/\s[\w-]+='\{&apos;[\s\S]*?\}'/gi, '');
-
-  // Remove duplicate id attributes (keep first occurrence)
-  const seenIds = new Set();
-  h = h.replace(/\bid="([^"]*)"/g, (match, id) => {
-    if (!id || seenIds.has(id)) return '';
-    seenIds.add(id);
-    return match;
-  });
-
-  // Normalize excessive whitespace
-  h = h.replace(/\n{3,}/g, '\n\n');
-
-  return h.trim();
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Step 2: preventInvalidNesting
-// Eliminates nested <button> inside <button> and <a> inside <a>
-// ─────────────────────────────────────────────────────────────────
-function preventInvalidNesting(html) {
-  if (!html) return '';
-  let res = html;
-
-  // Fix nested <button> inside <button>
-  // If an outer button contains an inner button, convert outer button to <div>
-  const buttonRegex = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
-  let hasNested = true;
-  let pass = 0;
-
-  while (hasNested && pass < 5) {
-    pass++;
-    hasNested = false;
-    res = res.replace(buttonRegex, (match, attrs, content) => {
-      if (/<button\b/i.test(content)) {
-        hasNested = true;
-        return `<div${attrs}>${content}</div>`;
-      }
-      return match;
-    });
-  }
-
-  // Fix nested <a> inside <a>
-  const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-  hasNested = true;
-  pass = 0;
-
-  while (hasNested && pass < 5) {
-    pass++;
-    hasNested = false;
-    res = res.replace(anchorRegex, (match, attrs, content) => {
-      if (/<a\b/i.test(content)) {
-        hasNested = true;
-        return `<div${attrs}>${content}</div>`;
-      }
-      return match;
-    });
-  }
-
-  return res;
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Step 3: parameterizeAssets (User-specific avatar reusability)
-// ─────────────────────────────────────────────────────────────────
-function parameterizeAssets(html) {
-  let avatarProp = null;
-  let htmlWithProps = html;
-
-  // Detect avatar or profile image
-  const avatarImgRegex = /<img\b([^>]*?\b(?:class|id|alt)=(["'])[^"']*(?:avatar|profile-photo|user-avatar)[^"']*\2[^>]*?)>/i;
-  const match = html.match(avatarImgRegex);
-
-  if (match) {
-    const imgAttrs = match[1];
-    const srcMatch = imgAttrs.match(/\bsrc=(["'])(.*?)\1/i);
-    if (srcMatch && srcMatch[2] && !srcMatch[2].startsWith('{')) {
-      avatarProp = srcMatch[2];
-      const updatedAttrs = imgAttrs.replace(/\bsrc=(["'])(.*?)\1/i, 'src={avatarUrl}');
-      htmlWithProps = html.replace(match[0], `<img${updatedAttrs}>`);
-    }
-  }
-
-  return { htmlWithProps, avatarProp };
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Step 4: htmlToJsx
-// ─────────────────────────────────────────────────────────────────
-function htmlToJsx(html) {
-  if (!html) return '';
-  let jsx = html;
-
-  // 1. Tag-specific attribute handling:
-  // User Rule 2: htmlFor ONLY on <label>
-  // User Rule 6: Form inputs - defaultValue / defaultChecked
-  jsx = jsx.replace(/<([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g, (match, tagName, attrs) => {
-    const lowerTag = tagName.toLowerCase();
-    let newAttrs = attrs;
-
-    // htmlFor only on label
-    if (lowerTag === 'label') {
-      newAttrs = newAttrs.replace(/\bfor=(["'])(.*?)\1/gi, 'htmlFor=$1$2$1');
-    } else {
-      // Drop invalid for="..." on <div>, <span>, etc.
-      newAttrs = newAttrs.replace(/\bfor=(["'])(.*?)\1\s*/gi, '');
-    }
-
-    // Input & Textarea defaultValue / defaultChecked to avoid controlled input warnings
-    if (lowerTag === 'input') {
-      const isReadOnly = /\breadonly\b/i.test(newAttrs);
-      const isButton = /\btype=["'](button|submit|reset|hidden)["']/i.test(newAttrs);
-      if (!isReadOnly && !isButton) {
-        newAttrs = newAttrs.replace(/\bvalue=(["'])(.*?)\1/gi, 'defaultValue=$1$2$1');
-      }
-      if (!isReadOnly && /\bchecked\b/i.test(newAttrs)) {
-        newAttrs = newAttrs.replace(/\bchecked=(["'])(.*?)\1/gi, 'defaultChecked');
-        newAttrs = newAttrs.replace(/\bchecked\b(?!=)/gi, 'defaultChecked');
-      }
-    } else if (lowerTag === 'textarea') {
-      const isReadOnly = /\breadonly\b/i.test(newAttrs);
-      if (!isReadOnly) {
-        newAttrs = newAttrs.replace(/\bvalue=(["'])(.*?)\1/gi, 'defaultValue=$1$2$1');
-      }
-    }
-
-    return `<${tagName}${newAttrs}>`;
-  });
-
-  // 2. Standard HTML attribute -> JSX attribute renames
-  const attrMap = {
-    'class=':           'className=',
-    'tabindex=':        'tabIndex=',
-    'autocomplete=':    'autoComplete=',
-    'readonly':         'readOnly',
-    'contenteditable=': 'contentEditable=',
-    'crossorigin=':     'crossOrigin=',
-    'enctype=':         'encType=',
-    'maxlength=':       'maxLength=',
-    'minlength=':       'minLength=',
-    'accesskey=':       'accessKey=',
-    'rowspan=':         'rowSpan=',
-    'colspan=':         'colSpan=',
-    'usemap=':          'useMap=',
-    'frameborder=':     'frameBorder=',
-    'allowfullscreen':  'allowFullScreen',
-    'spellcheck=':      'spellCheck=',
-    'novalidate':       'noValidate',
-    'autofocus':        'autoFocus',
-    'autoplay':         'autoPlay',
-    'charset=':         'charSet=',
-    'hreflang=':        'hrefLang=',
-    'srclang=':         'srcLang=',
-    'playsinline':      'playsInline',
-  };
-  Object.entries(attrMap).forEach(([from, to]) => {
-    jsx = jsx.replace(new RegExp(`\\b${escapeRegex(from)}`, 'gi'), to);
-  });
-
-  // 3. User Rule 10: SVG attributes to React camelCase
-  const svgAttrMap = {
-    'viewbox=':                    'viewBox=',
-    'fill-rule=':                  'fillRule=',
-    'clip-rule=':                  'clipRule=',
-    'stroke-width=':               'strokeWidth=',
-    'stroke-linecap=':             'strokeLinecap=',
-    'stroke-linejoin=':            'strokeLinejoin=',
-    'stroke-miterlimit=':          'strokeMiterlimit=',
-    'stroke-dasharray=':           'strokeDasharray=',
-    'stroke-dashoffset=':          'strokeDashoffset=',
-    'stroke-opacity=':             'strokeOpacity=',
-    'fill-opacity=':               'fillOpacity=',
-    'stop-color=':                 'stopColor=',
-    'stop-opacity=':               'stopOpacity=',
-    'xlink:href=':                 'xlinkHref=',
-    'xmlns:xlink=':                'xmlnsXlink=',
-    'preserveaspectratio=':        'preserveAspectRatio=',
-    'color-interpolation-filters=':'colorInterpolationFilters=',
-  };
-  Object.entries(svgAttrMap).forEach(([from, to]) => {
-    jsx = jsx.replace(new RegExp(`\\b${escapeRegex(from)}`, 'gi'), to);
-  });
-
-  // 4. Decode HTML entities in attribute values
-  jsx = jsx.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'");
-
-  // 5. User Rule 3: Convert inline style="..." -> style={{ ... }} preserving CSS custom properties
-  jsx = jsx.replace(/\bstyle="([^"]*)"/g, (_, cssText) => `style={${cssStringToJsxStyleObj(cssText)}}`);
-
-  // 6. Clean boolean attributes (e.g. disabled="" -> disabled)
-  jsx = jsx.replace(/\b(disabled|required|checked|defaultChecked|readOnly)=""/gi, '$1');
-
-  // 7. Self-close void HTML elements
-  const VOID = ['img','input','br','hr','meta','link','area','base','col','embed','param','source','track','wbr'];
-  VOID.forEach(el => {
-    jsx = jsx.replace(new RegExp(`<(${el})(\\s[^>]*)?(?<!/)>`, 'gi'), (_, tag, attrs) => `<${tag}${attrs || ''} />`);
-  });
-
-  // Clean up extra spaces before />
-  jsx = jsx.replace(/ {2,}\/>/g, ' />');
-
-  return jsx.trim();
-}
-
-// ─────────────────────────────────────────────────────────────────
-// CSS text → JSX style object string
-// Preserves CSS custom properties as quoted keys (--yt-*: 'value')
-// ─────────────────────────────────────────────────────────────────
-function cssStringToJsxStyleObj(cssText) {
-  if (!cssText || !cssText.trim()) return '{}';
-  const entries = cssText.split(';')
-    .map(s => s.trim()).filter(Boolean)
-    .map(pair => {
-      const colonIdx = pair.indexOf(':');
-      if (colonIdx === -1) return null;
-      const prop  = pair.slice(0, colonIdx).trim();
-      const value = pair.slice(colonIdx + 1).trim();
-      if (!prop || !value) return null;
-
-      // User Rule 3: CSS custom properties beginning with -- MUST remain quoted string keys
-      // and NEVER be camelCased!
-      if (prop.startsWith('--')) {
-        return `'${prop}': '${value.replace(/'/g, "\\'")}'`;
-      }
-
-      // Standard CSS properties -> camelCase
-      let camel = prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      if (camel.startsWith('Ms')) camel = 'ms' + camel.slice(2);
-      return `${camel}: '${value.replace(/'/g, "\\'")}'`;
-    }).filter(Boolean);
-
-  return entries.length ? `{ ${entries.join(', ')} }` : '{}';
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Step 5: Inject Tailwind classes onto root element
-// ─────────────────────────────────────────────────────────────────
-function injectTailwindOnRoot(jsx, twClasses) {
-  if (!twClasses) return jsx;
-  if (/className="([^"]*)"/.test(jsx)) {
-    return jsx.replace(/className="([^"]*)"/, (_, existing) =>
-      `className="${(existing + ' ' + twClasses).trim()}"`
-    );
-  }
-  if (/className=\{/.test(jsx)) {
-    return jsx.replace(/className=\{([^}]*)\}/, (_, expr) =>
-      `className={\`${twClasses} \${${expr.trim()}}\`}`
-    );
-  }
-  return jsx.replace(/^<([a-zA-Z][a-zA-Z0-9-]*)(\s|>)/, (_, tagName, after) =>
-    `<${tagName} className="${twClasses}"${after}`
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Step 6: validateAndRepairJsx (User Rule 11)
-// ─────────────────────────────────────────────────────────────────
-export function validateAndRepairJsx(jsx) {
-  let validated = jsx;
-
-  // 1. Ensure no nested buttons survived
-  validated = preventInvalidNesting(validated);
-
-  // 2. Ensure no negative operator in style object keys (e.g. { -Yt...: ... })
-  validated = validated.replace(/style=\{\{\s*-[a-zA-Z]/g, match => {
-    return match.replace('-', "'--");
-  });
-
-  // 3. Ensure no dangling unclosed custom element tag
-  validated = validated.replace(/<\/?(?:yt|ytd|tp-yt)-[a-zA-Z0-9-]+\b[^>]*>/gi, '');
-
-  return validated;
-}
-
-// ─────────────────────────────────────────────────────────────────
-// JSDoc + Props Helpers
-// ─────────────────────────────────────────────────────────────────
-function buildPropsJsdoc(data, twClasses) {
-  const lines = ['/**', ' * Auto-generated Standalone React Component by DOMLens'];
-  if (data.tag)      lines.push(` * @origin  <${data.tag.toLowerCase()}>`);
-  if (data.selector) lines.push(` * @selector ${data.selector}`);
-  if (twClasses)     lines.push(` * @tailwind ${twClasses}`);
-  lines.push(' * @param {string} [className] Extra Tailwind utility classes to merge');
-  lines.push(' * @param {React.ReactNode} [children] Child content override');
-  lines.push(' */');
-  return lines.join('\n');
-}
-
-function buildTypedProps(data, avatarProp) {
-  const propsList = [];
-  if (avatarProp) {
-    propsList.push(`avatarUrl = '${avatarProp}'`);
-  }
-  propsList.push("className = ''");
-  const hasChildren = data.general && data.general.textContent && data.general.textContent.trim();
-  if (hasChildren) {
-    propsList.push('children');
-  }
-  propsList.push('...props');
-
-  return `{ ${propsList.join(', ')} }`;
-}
-
 function sanitizeComponentName(id, classes, tag) {
   let name = 'SelectedComponent';
   if (id && id !== 'N/A') name = toPascalCase(id);
   else if (classes && classes.length > 0) name = toPascalCase(classes[0]);
   else if (tag) name = toPascalCase(tag) + 'Component';
-  return name.replace(/[^a-zA-Z0-9]/g, '') || 'Component';
+  const identifier = name.replace(/[^a-zA-Z0-9]/g, '') || 'Component';
+  return /^[A-Z]/.test(identifier) ? identifier : 'Component' + identifier;
 }
 
 function toPascalCase(str) {
@@ -575,12 +155,75 @@ function toPascalCase(str) {
     .replace(/\s+/g, '');
 }
 
-function escapeRegex(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const reactNames = {
+  class:'className', for:'htmlFor', tabindex:'tabIndex', readonly:'readOnly', maxlength:'maxLength',
+  colspan:'colSpan', rowspan:'rowSpan', autocomplete:'autoComplete', srcset:'srcSet',
+  crossorigin:'crossOrigin', 'xlink:href':'xlinkHref', 'xml:space':'xmlSpace',
+  'xmlns:xlink':'xmlnsXlink', spellcheck:'spellCheck', contenteditable:'contentEditable',
+  autofocus:'autoFocus', playsinline:'playsInline', allowfullscreen:'allowFullScreen'
+};
+const booleans = new Set(['disabled','required','multiple','readOnly','hidden','autoFocus','controls','loop','muted','open','allowFullScreen','playsInline']);
+const omit = new Set([...FRAMEWORK_ATTRS,'is','srcdoc','key','ref','children','dangerouslysetinnerhtml']);
+const blocked = new Set(['script','iframe','object','embed','base','link','meta','template']);
+
+function generateReactTailwind(html, css, name, utilities, typed) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const root = template.content.firstElementChild;
+  const avatar = Array.from(template.content.querySelectorAll('img[src]')).find(img =>
+    /avatar|profile.photo/i.test([img.id,img.className,img.alt].join(' ')));
+  const rootTag = mappedTag(root);
+  const rootType = rootTag && /^[a-z]+$/.test(rootTag) && document.createElement(rootTag).constructor !== HTMLUnknownElement
+    ? JSON.stringify(rootTag) : '"div"';
+  const params = ["className = ''", 'children'];
+  if (avatar) params.push('avatarUrl = ' + JSON.stringify(avatar.getAttribute('src')));
+  const annotation = typed ? ': React.ComponentPropsWithoutRef<' + rootType + '> & { avatarUrl?: string; children?: React.ReactNode }' : '';
+  const cssBlock = css ? '<style>{' + JSON.stringify(css) + '}</style>' : '';
+  const markup = Array.from(template.content.childNodes, render).join('');
+  return "import React from 'react';\n\nexport default function " + name + '({ ' + params.join(', ') +
+    ', ...props }' + annotation + ') {\n  return (\n    <>\n      ' + cssBlock + '\n      ' + markup + '\n    </>\n  );\n}\n';
+
+  function mappedTag(node) {
+    if (!node) return null;
+    const tag = node.localName;
+    if (Object.hasOwn(CUSTOM_ELEMENT_MAP,tag)) return CUSTOM_ELEMENT_MAP[tag];
+    if (blocked.has(tag)) return null;
+    return /^[a-z][a-zA-Z0-9]*$/.test(tag) ? tag : 'div';
+  }
+
+  function render(node) {
+    if (node.nodeType === Node.TEXT_NODE) return '{' + JSON.stringify(node.nodeValue) + '}';
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = mappedTag(node);
+    if (!tag) return '';
+    const attrs = [];
+    for (const {name:key,value} of node.attributes) {
+      if (omit.has(key.toLowerCase()) || /^on/i.test(key) || !/^[a-zA-Z_][\w-]*$/.test(reactNames[key] || key)) continue;
+      if (key === 'class' && node === root) continue;
+      if (['src','href','xlink:href','action','formaction'].includes(key) && /^\s*(javascript|vbscript):/i.test(value)) continue;
+      let prop = reactNames[key] || key;
+      if (node.namespaceURI === 'http://www.w3.org/2000/svg' && !/^(aria|data)-/.test(prop)) prop = prop.replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
+      if (key === 'checked') prop = 'defaultChecked';
+      if (key === 'value' && ['input','textarea','select'].includes(tag)) prop = 'defaultValue';
+      if (key === 'style') {
+        const styles = {};
+        for (const property of node.style) {
+          const normalized = property.startsWith('--') ? property : property.replace(/-([a-z])/g,(_,c)=>c.toUpperCase()).replace(/^Ms/,'ms');
+          styles[normalized] = node.style.getPropertyValue(property);
+        }
+        attrs.push('style={' + JSON.stringify(styles) + (typed ? ' as React.CSSProperties' : '') + '}');
+      } else if (booleans.has(prop) || key === 'checked') attrs.push(prop);
+      else attrs.push(prop + '={' + (node === avatar && key === 'src' ? 'avatarUrl' : JSON.stringify(value)) + '}');
+    }
+    if (node === root) {
+      const classes = [node.getAttribute('class'),utilities].filter(Boolean).join(' ');
+      attrs.push('className={[' + JSON.stringify(classes) + ", className].filter(Boolean).join(' ')}",'{...props}');
+    }
+    const opening = '<' + [tag,...attrs].join(' ');
+    if (['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'].includes(tag)) return opening + ' />';
+    const content = Array.from(node.childNodes,render).join('');
+    const body = node === root ? '{children ?? <>' + content + '</>}' : content;
+    return opening + '>' + body + '</' + tag + '>';
+  }
 }
 
-function indentCode(str, spaces = 2) {
-  if (!str) return '';
-  const pad = ' '.repeat(spaces);
-  return str.split('\n').map(line => line.trim() ? pad + line : '').join('\n');
-}

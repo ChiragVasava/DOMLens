@@ -35,7 +35,15 @@ export function buildLivePreviewDoc(html, css, options = {}) {
   const canvasTextColor = effectiveColor;
 
   // Ensure table/list fragments are valid in isolation
-  let safeHtml = (html || '').trim();
+  const template = document.createElement('template');
+  template.innerHTML = (html || '').trim();
+  template.content.querySelectorAll('script,iframe,object,embed,link,meta,base,template,foreignObject,animate,set').forEach(node => node.remove());
+  for (const node of template.content.querySelectorAll('*')) {
+    for (const attr of [...node.attributes]) {
+      if (/^on/i.test(attr.name) || ['action','formaction','srcdoc','target'].includes(attr.name) || (['href','xlink:href'].includes(attr.name) && !attr.value.startsWith('#'))) node.removeAttribute(attr.name);
+    }
+  }
+  let safeHtml = template.innerHTML;
   const trimmed = safeHtml.toLowerCase();
   if (trimmed.startsWith('<td') || trimmed.startsWith('<th')) {
     safeHtml = `<table style="border-collapse:collapse;width:100%;"><tbody><tr>${safeHtml}</tr></tbody></table>`;
@@ -51,8 +59,9 @@ export function buildLivePreviewDoc(html, css, options = {}) {
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src data:; form-action 'none'; base-uri 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  ${options.pageStyles || ''}
+  
   <style>
     /* ── Isolated Canvas Surface (Source of Truth: Original Component) ── */
     html {
@@ -60,7 +69,7 @@ export function buildLivePreviewDoc(html, css, options = {}) {
       padding: 0;
       background-color: ${canvasBg};
       color: ${canvasTextColor};
-      font-family: ${effectiveFontFamily};
+      font-family: ${effectiveFontFamily.replace(/</g, '')};
       overflow: auto;
     }
     body {
@@ -91,7 +100,7 @@ export function buildLivePreviewDoc(html, css, options = {}) {
     }
 
     /* ── Component Scoped CSS ── */
-    ${css || ''}
+    ${(css || '').replace(/</g, '\\3c ')}
   </style>
 </head>
 <body>

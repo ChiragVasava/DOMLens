@@ -22,21 +22,8 @@ import { extractElementAssets, filterAssets } from '../utils/asset_extractor.js'
 import { ComponentState } from '../utils/component_state.js';
 import { buildLivePreviewDoc } from '../utils/preview_renderer.js';
 import { detectSimpleTextEdit, detectSimpleStyleEdit } from '../utils/text_editor.js';
-import {
-  callLlmEditComponent,
-  callLlmGenerateReact,
-  getLlmConfig,
-  saveLlmConfig,
-  clearLlmConfig,
-  switchLlmProvider,
-  detectProvider,
-  maskApiKey,
-  isModelObsolete,
-  LLM_PROVIDERS,
-  DEFAULT_MODELS,
-  DEFAULT_GEMINI_MODEL,
-  PROVIDER_FREE_MODELS
-} from '../utils/llm_service.js';
+import { sanitizeComponent } from '../utils/sanitize.js';
+import { requestAi } from '../utils/ai_client.js';
 
 export class InspectorPanel {
   constructor(shadowRoot) {
@@ -55,14 +42,6 @@ export class InspectorPanel {
     // Cached AI-generated React component to avoid regenerating repeatedly unless requested
     this.cachedAiReact = null;
     this.isGeneratingAiReact = false;
-
-    // AI Settings Cache for UI display
-    this.llmConfig = {
-      apiKey: '',
-      provider: LLM_PROVIDERS.GEMINI,
-      model: DEFAULT_MODELS[LLM_PROVIDERS.GEMINI],
-      isConfigured: false
-    };
 
     // Concurrency guard & active edit lifecycle management (Requirement 7)
     this.isApplyingEdit = false;
@@ -614,9 +593,7 @@ export class InspectorPanel {
       });
     });
 
-    getLlmConfig().then(cfg => {
-      this.llmConfig = cfg;
-    });
+
 
     this.setupEventListeners();
   }
@@ -754,7 +731,7 @@ export class InspectorPanel {
         const segGroup = segBtn.dataset.segGroup;
         const value = segBtn.dataset.segValue;
         if (segGroup === 'codeFormat') this.state.setCodeFormat(value);
-        if (segGroup === 'codeScope') this.state.setCodeScope(value);
+        
         if (segGroup === 'assetFilter') this.state.setAssetFilter(value);
         this.renderTabContent();
         return;
@@ -809,27 +786,14 @@ export class InspectorPanel {
         return;
       }
 
-      // Settings: Save API Key
-      if (e.target.closest('#saveApiKeyBtn')) {
-        e.stopPropagation();
-        await this._handleSaveApiKey();
-        return;
-      }
-
-      // Settings: Clear API Key
-      if (e.target.closest('#clearApiKeyBtn')) {
-        e.stopPropagation();
-        await this._handleClearApiKey();
-        return;
-      }
-
+      if (e.target.closest('#openOptions')) { await chrome.runtime.sendMessage({action:'OPEN_OPTIONS'}); return; }
       // Copy Action Trigger
       if (copyBtn) {
         e.stopPropagation();
         const text = copyBtn.dataset.copyText;
         if (text) {
-          await copyToClipboard(decodeHTMLEntities(text));
-          this.toastManager.show('✓ Copied to clipboard!', 'success');
+          const copied = await copyToClipboard(text);
+          this.toastManager.show(copied ? 'Copied to clipboard.' : 'Copy failed.', copied ? 'success' : 'error');
         }
         return;
       }
@@ -859,40 +823,7 @@ export class InspectorPanel {
       }
     });
 
-    // ─── Settings Provider & Model Dropdown Change Sync ───
-    this.panelContainer.addEventListener('change', async (e) => {
-      if (e.target && e.target.id === 'settingsProviderSelect') {
-        const provider = e.target.value;
-        const switched = await switchLlmProvider(provider);
-        this.llmConfig = switched;
-        this.toastManager.show(`Switched provider to ${provider.toUpperCase()}`, 'info');
-        this.renderTabContent();
-      } else if (e.target && e.target.id === 'settingsModelSelect') {
-        const model = e.target.value;
-        this.llmConfig.model = model;
-        await saveLlmConfig(this.llmConfig.apiKey, this.llmConfig.provider, model);
-        this.toastManager.show(`Model: ${model}`, 'info');
-      }
-    });
-
-    // Auto-detect provider if user pastes a recognized API key prefix (e.g. gsk_ for Groq, AIza for Gemini)
-    this.panelContainer.addEventListener('input', (e) => {
-      if (e.target && e.target.id === 'settingsApiKeyInput') {
-        const key = e.target.value.trim();
-        const detected = detectProvider(key);
-        const providerSelect = this.panelContainer.querySelector('#settingsProviderSelect');
-        if (providerSelect && detected !== providerSelect.value && key.length >= 8) {
-          providerSelect.value = detected;
-          switchLlmProvider(detected).then(switched => {
-            this.llmConfig = switched;
-            this.renderTabContent();
-          });
-        }
-      }
-    });
   }
-
-  // ─── Theme Management ───
 
   _doToggleTheme(headerBtn) {
     const newTheme = this.themeManager.toggleTheme();
@@ -968,7 +899,9 @@ export class InspectorPanel {
 
     try {
       const effectiveTheme = this.themeManager.getEffectiveTheme(this.state.theme);
-      const result = await callLlmEditComponent({
+      const revision = this.state.revision;
+      const controller = this.activeEditAbortController;
+      const result = await requestAi('edit', {
         instruction,
         currentHtml: this.state.current.html,
         currentCss: this.state.current.css,
@@ -978,8 +911,10 @@ export class InspectorPanel {
         signal: this.activeEditAbortController.signal
       });
 
-      // Update central component state
-      this.state.updateCurrent(result.html, result.css, result.changes);
+      if (controller.signal.aborted || this.state.revision !== revision) return;
+      const safeHtml = sanitizeComponent(result.html);
+      if (!safeHtml.trim()) throw new Error('The provider returned no displayable component.');
+      this.state.updateCurrent(safeHtml, result.css, result.changes);
       this.toastManager.show('✓ Component updated with AI!', 'success');
     } catch (err) {
       if (err.name === 'AbortError' || err.message?.includes('canceled')) {
@@ -993,6 +928,7 @@ export class InspectorPanel {
         this.toastManager.show(toastMsg, 'error');
       }
     } finally {
+      if (this.activeEditRequestId !== editRequestId) return;
       this.isApplyingEdit = false;
       this.activeEditAbortController = null;
       this.activeEditRequestId = null;
@@ -1020,13 +956,15 @@ export class InspectorPanel {
     this.renderTabContent();
 
     try {
-      const code = await callLlmGenerateReact({
+      const revision = this.state.revision;
+      const code = await requestAi('react', {
         html: this.state.current.html,
         css: this.state.current.css,
         elementData: this.state.original.elementData,
         assets: this.state.original.assets
       });
 
+      if (this.state.revision !== revision) return;
       this.cachedAiReact = code;
       this.toastManager.show('✓ React component generated with AI & Tailwind!', 'success');
     } catch (err) {
@@ -1040,43 +978,6 @@ export class InspectorPanel {
 
   // ─── Settings AI Key Handlers ───
 
-  async _handleSaveApiKey() {
-    const keyInput = this.panelContainer.querySelector('#settingsApiKeyInput');
-    const providerSelect = this.panelContainer.querySelector('#settingsProviderSelect');
-    const modelSelect = this.panelContainer.querySelector('#settingsModelSelect');
-
-    const provider = providerSelect ? providerSelect.value : (this.llmConfig.provider || LLM_PROVIDERS.GEMINI);
-    const model = modelSelect ? modelSelect.value.trim() : (this.llmConfig.model || DEFAULT_MODELS[provider] || DEFAULT_GEMINI_MODEL);
-
-    let key = keyInput ? keyInput.value.trim() : '';
-    // If input is left blank, check if a key was previously configured for this provider
-    if (!key && this.llmConfig.apiKeys && this.llmConfig.apiKeys[provider]) {
-      key = this.llmConfig.apiKeys[provider];
-    } else if (!key && this.llmConfig.isConfigured && this.llmConfig.apiKey && this.llmConfig.provider === provider) {
-      key = this.llmConfig.apiKey;
-    }
-
-    if (!key) {
-      this.toastManager.show(`Please enter an API key for ${provider.toUpperCase()}`, 'warning');
-      return;
-    }
-
-    const saved = await saveLlmConfig(key, provider, model);
-    this.llmConfig = saved;
-    this.toastManager.show(`✓ Saved configuration for ${provider.toUpperCase()} (${model})!`, 'success');
-    this.renderTabContent();
-  }
-
-  async _handleClearApiKey() {
-    if (!confirm('Are you sure you want to clear the configured API key for this provider?')) return;
-    await clearLlmConfig(this.llmConfig.provider);
-    this.llmConfig = await getLlmConfig(this.llmConfig.provider);
-    this.toastManager.show('API key cleared for active provider', 'info');
-    this.renderTabContent();
-  }
-
-  // ─── Public API ───
-
   updateData(data, element = null) {
     if (this.activeEditAbortController) {
       this.activeEditAbortController.abort();
@@ -1086,7 +987,7 @@ export class InspectorPanel {
     this.targetElement = element;
     if (!data) return;
 
-    const html = data.componentHtml || data.general?.fullOuterHTML || element?.outerHTML || '';
+    const html = data.componentHtml || data.general?.fullOuterHTML || '';
     const css = data.componentCss || data.rawCss || '';
     const assets = extractElementAssets(element || document.body);
 
@@ -1134,7 +1035,7 @@ export class InspectorPanel {
       return;
     }
 
-    const d = this.state.original.elementData;
+    const d = this.state.original.elementData || {};
     const general = d.general || { tagName: 'DIV', id: 'N/A', classList: [], textContent: '' };
     const typography = d.typography || { fontFamily: 'system-ui', fontSize: '16px', fontWeight: '400', lineHeight: 'normal', letterSpacing: 'normal' };
     const colors = d.colors || { color: '#000000', backgroundColor: '#ffffff', hexColor: '#000000', hexBgColor: '#ffffff', hexBorderColor: '#cccccc' };
@@ -1200,7 +1101,7 @@ export class InspectorPanel {
             <span class="node-badge">${targetWidth}×${targetHeight}px • Source: ${compScheme.toUpperCase()}</span>
           </div>
           <div class="domlens-card" style="padding:4px;background:${compBg};border:1px solid var(--q-border);flex:1;min-height:280px;display:flex;">
-            <iframe id="livePreviewFrame" style="width:100%;flex:1;min-height:280px;border:none;border-radius:8px;background:${compBg};" srcdoc="${_escapeAttr(previewHtml)}"></iframe>
+            <iframe sandbox="" referrerpolicy="no-referrer" title="Component preview" id="livePreviewFrame" style="width:100%;flex:1;min-height:280px;border:none;border-radius:8px;background:${compBg};" srcdoc="${_esc(previewHtml)}"></iframe>
           </div>
           ${this.state.current.changes.length > 0 ? `
             <div class="alert-box success">
@@ -1410,7 +1311,7 @@ export class InspectorPanel {
             <div class="prop-row" style="font-size:10px;color:var(--q-text-muted);margin-bottom:4px;">
               <span>${fmt.toUpperCase()} • ${codeOutput.length} chars</span>
               <div style="display:flex;gap:4px;">
-                ${fmt === CODE_FORMATS.REACT && this.llmConfig.isConfigured ? `
+                ${fmt === CODE_FORMATS.REACT ? `
                   <button class="q-btn" id="generateAiReactBtn" ${this.isGeneratingAiReact ? 'disabled' : ''} style="padding:2px 8px;font-size:10px;">
                     ${this.isGeneratingAiReact ? '⚡ Generating...' : '⚡ Generate with AI'}
                   </button>
@@ -1536,100 +1437,8 @@ export class InspectorPanel {
       // 9. SETTINGS TAB (AI Configuration & Theme)
       // ══════════════════════════════════════════════
       case 'settings': {
-        triggerBar.innerHTML = `<div class="trigger-input-pill"><span>⚙️ Extension Settings &amp; AI Configuration</span></div>`;
-        const activeProvider = this.llmConfig.provider || LLM_PROVIDERS.GEMINI;
-        const keyForActiveProvider = this.llmConfig.apiKey || (this.llmConfig.apiKeys && this.llmConfig.apiKeys[activeProvider]) || '';
-        const isConfiguredForProvider = !!keyForActiveProvider;
-        const maskedKey = maskApiKey(keyForActiveProvider);
-
-        const providerPlaceholders = {
-          gemini: 'Enter Gemini API key (AIza...)',
-          groq: 'Enter Groq API key (gsk_...) - Free & Ultra-Fast',
-          openrouter: 'Enter OpenRouter API key (sk-or-...)',
-          openai: 'Enter OpenAI API key (sk-...)'
-        };
-        const activePlaceholder = isConfiguredForProvider ? maskedKey : (providerPlaceholders[activeProvider] || 'Enter your API key...');
-
-        body.innerHTML = `
-          <!-- AI Configuration Card -->
-          <div class="domlens-card">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-              <span style="font-weight:700;font-size:12px;color:var(--q-text-primary);">AI Configuration</span>
-              <span class="status-pill-badge ${isConfiguredForProvider ? 'configured' : 'not-configured'}">
-                ${isConfiguredForProvider ? '● Configured' : '○ Not Configured'}
-              </span>
-            </div>
-            <div style="font-size:10px;color:var(--q-text-muted);margin-bottom:6px;">
-              Required for natural language editing and AI React component generation.
-            </div>
-
-            <div class="prop-grid">
-              <div class="prop-row">
-                <span class="prop-label">Provider:</span>
-                <select id="settingsProviderSelect" class="q-select" style="flex:1;">
-                  <option value="gemini" ${activeProvider === 'gemini' ? 'selected' : ''}>Google Gemini (Free Tier)</option>
-                  <option value="groq" ${activeProvider === 'groq' ? 'selected' : ''}>Groq (Free &amp; Ultra-Fast)</option>
-                  <option value="openrouter" ${activeProvider === 'openrouter' ? 'selected' : ''}>OpenRouter (Free Models)</option>
-                  <option value="openai" ${activeProvider === 'openai' ? 'selected' : ''}>OpenAI</option>
-                </select>
-              </div>
-
-              <div class="prop-row">
-                <span class="prop-label">API Key:</span>
-                <input type="password" id="settingsApiKeyInput" class="q-input" 
-                       placeholder="${_esc(activePlaceholder)}" 
-                       value="" />
-              </div>
-
-              <div class="prop-row">
-                <span class="prop-label">Model:</span>
-                <select id="settingsModelSelect" class="q-select" style="flex:1;">
-                  ${(() => {
-                    const currentProvider = this.llmConfig.provider || 'gemini';
-                    const models = PROVIDER_FREE_MODELS[currentProvider] || [];
-                    let currentModel = this.llmConfig.model;
-                    if (!currentModel || isModelObsolete(currentModel) || !models.some(m => m.id === currentModel)) {
-                      currentModel = DEFAULT_MODELS[currentProvider] || models[0]?.id || DEFAULT_GEMINI_MODEL;
-                      this.llmConfig.model = currentModel;
-                    }
-                    const hasCurrent = models.some(m => m.id === currentModel);
-                    let optionsHtml = models.map(m => `
-                      <option value="${_esc(m.id)}" ${(currentModel === m.id) ? 'selected' : ''}>
-                        ${_esc(m.name)}
-                      </option>
-                    `).join('');
-                    if (!hasCurrent && currentModel && !isModelObsolete(currentModel)) {
-                      optionsHtml = `<option value="${_esc(currentModel)}" selected>${_esc(currentModel)} (Custom)</option>` + optionsHtml;
-                    }
-                    return optionsHtml;
-                  })()}
-                </select>
-              </div>
-            </div>
-
-            <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:6px;">
-              ${this.llmConfig.isConfigured ? `
-                <button class="q-btn q-btn-danger" id="clearApiKeyBtn">Clear Key</button>
-              ` : ''}
-              <button class="q-btn q-btn-primary" id="saveApiKeyBtn">Save Configuration</button>
-            </div>
-          </div>
-
-          <!-- Appearance Card -->
-          <div class="domlens-card">
-            <div style="font-weight:700;font-size:12px;color:var(--q-text-primary);margin-bottom:4px;">Appearance</div>
-            <div class="prop-row">
-              <span class="prop-label">Current Theme:</span>
-              <span class="prop-value">${effectiveTheme === THEMES.DARK ? '🌙 Dark' : '☀️ Light'}</span>
-            </div>
-            <div class="prop-row" style="margin-top:4px;">
-              <span class="prop-label">Toggle Theme:</span>
-              <button class="q-btn" id="settingsThemeToggleBtn">
-                Switch to ${effectiveTheme === THEMES.DARK ? '☀️ Light' : '🌙 Dark'} Mode
-              </button>
-            </div>
-          </div>  
-        `;
+        triggerBar.textContent = 'AI settings';
+        body.innerHTML = '<button class="q-btn" id="openOptions">Open provider settings</button>';
         break;
       }
 
@@ -1672,10 +1481,6 @@ function _esc(str) {
     .replace(/'/g, '&#039;');
 }
 
-function _escapeAttr(str) {
-  if (!str) return '';
-  return str.replace(/"/g, '&quot;');
-}
 
 function _propRow(label, value) {
   return `<div class="prop-row"><span class="prop-label">${label}</span><span class="prop-value">${value}</span></div>`;
